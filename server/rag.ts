@@ -21,6 +21,7 @@ export interface StoredDocument {
   createdAt: string;
   suggestedQuestions: string[];
   extractionMethod: 'text' | 'vision';
+  hasEmbeddings?: boolean;
   chunks: StoredChunk[];
 }
 
@@ -33,6 +34,7 @@ export interface PublicDocumentSummary {
   createdAt: string;
   suggestedQuestions: string[];
   extractionMethod: 'text' | 'vision';
+  hasEmbeddings: boolean;
 }
 
 export interface RetrievedCitation {
@@ -47,7 +49,13 @@ const STORE_PATH = path.join('/tmp', 'foliorag-documents.json');
 const documentsMap = new Map<string, StoredDocument>();
 
 function getAiClient(): GoogleGenAI {
-  const rawKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+  const rawKey =
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    process.env.VITE_GEMINI_API_KEY ||
+    process.env.API_KEY ||
+    '';
   const apiKey = rawKey.trim().replace(/^["']|["']$/g, '');
   if (!apiKey) {
     throw new Error('MISSING_GEMINI_API_KEY');
@@ -130,6 +138,7 @@ function toSummary(doc: StoredDocument): PublicDocumentSummary {
     createdAt: doc.createdAt,
     suggestedQuestions: doc.suggestedQuestions,
     extractionMethod: doc.extractionMethod,
+    hasEmbeddings: doc.hasEmbeddings !== false,
   };
 }
 
@@ -431,7 +440,19 @@ export async function ingestPdfDocument(
     rawChunks.push(...splitPageIntoChunks(page.pageNumber, page.text));
   }
 
-  const embeddings = await embedTexts(rawChunks.map((c) => c.text));
+  let embeddings: number[][] = [];
+  let hasEmbeddings = false;
+  try {
+    embeddings = await embedTexts(rawChunks.map((c) => c.text));
+    hasEmbeddings = true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!msg.includes('MISSING_GEMINI_API_KEY')) {
+      throw err;
+    }
+    embeddings = rawChunks.map(() => []);
+  }
+
   const docId = crypto.randomUUID();
 
   const storedChunks: StoredChunk[] = rawChunks.map((chunk, idx) => ({
@@ -447,7 +468,9 @@ export async function ingestPdfDocument(
     .slice(0, 4)
     .map((c) => `[Page ${c.pageNumber}] ${c.text}`)
     .join('\n\n');
-  const suggestedQuestions = await generateSuggestedQuestions(filename, previewText);
+  const suggestedQuestions = hasEmbeddings
+    ? await generateSuggestedQuestions(filename, previewText)
+    : [];
 
   const doc: StoredDocument = {
     id: docId,
@@ -457,6 +480,7 @@ export async function ingestPdfDocument(
     createdAt: new Date().toISOString(),
     suggestedQuestions,
     extractionMethod,
+    hasEmbeddings,
     chunks: storedChunks,
   };
 
@@ -529,6 +553,16 @@ export async function queryDocumentRag(params: {
   const doc = documentsMap.get(params.documentId);
   if (!doc) {
     throw new Error('Document not found.');
+  }
+
+  if (doc.hasEmbeddings === false || doc.chunks.some((c) => c.embedding.length === 0)) {
+    const newEmbeddings = await embedTexts(doc.chunks.map((c) => c.text));
+    doc.chunks = doc.chunks.map((c, idx) => ({
+      ...c,
+      embedding: newEmbeddings[idx],
+    }));
+    doc.hasEmbeddings = true;
+    saveStoreToDisk();
   }
 
   const topK = Math.min(Math.max(Number(params.topK) || 5, 1), Math.min(10, doc.chunks.length));

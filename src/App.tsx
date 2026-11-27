@@ -699,12 +699,14 @@ export default function App() {
                       {activeMessages.length === 0 ? (
                         <div className="mx-auto flex max-w-2xl flex-col py-8">
                           <h2 className="text-lg font-semibold text-slate-900">
-                            Ready to answer questions from this PDF
+                            {activeDocument.hasEmbeddings === false
+                              ? 'PDF extracted — AI key needed for Q&A'
+                              : 'Ready to answer questions from this PDF'}
                           </h2>
                           <p className="mt-1.5 text-sm text-slate-600">
-                            Ask anything specific or choose a suggested prompt below. Each
-                            answer retrieves the most relevant passages and cites the source
-                            page.
+                            {activeDocument.hasEmbeddings === false
+                              ? 'Your PDF pages and chunks are ready to inspect and search under Browse Chunks. Configure GEMINI_API_KEY in your server environment variables to enable AI Q&A.'
+                              : 'Ask anything specific or choose a suggested prompt below. Each answer retrieves the most relevant passages and cites the source page.'}
                           </p>
 
                           {activeDocument.suggestedQuestions.length > 0 && (

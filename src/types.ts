@@ -15,6 +15,7 @@ export interface RagDocumentSummary {
   createdAt: string;
   suggestedQuestions: string[];
   extractionMethod: 'text' | 'vision';
+  hasEmbeddings?: boolean;
 }
 
 export interface RagDocumentDetail extends RagDocumentSummary {

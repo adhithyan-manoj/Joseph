@@ -42,8 +42,7 @@ function formatApiError(err: unknown): { status: number; message: string } {
   ) {
     return {
       status: 400,
-      message:
-        'Your GEMINI_API_KEY was rejected by the Gemini API. Please check the key value and redeploy.',
+      message: `Your Gemini API key was rejected by Google (${rawMessage}). Check that the key is valid and has no HTTP-referrer restrictions.`,
     };
   }
   if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
