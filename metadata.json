@@ -1,0 +1,6 @@
+{
+  "name": "FolioRAG",
+  "description": "A simple PDF RAG workspace to upload PDF documents, inspect extracted chunks, and ask grounded questions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
