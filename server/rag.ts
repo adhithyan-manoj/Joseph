@@ -482,6 +482,45 @@ function cosineSimilarity(a: number[], b: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
+export function hasDocument(id: string): boolean {
+  return documentsMap.has(id);
+}
+
+export async function rehydrateDocument(params: {
+  id: string;
+  filename: string;
+  sizeBytes: number;
+  totalPages: number;
+  createdAt: string;
+  suggestedQuestions: string[];
+  extractionMethod: 'text' | 'vision';
+  chunks: Array<{
+    id: string;
+    pageNumber: number;
+    chunkIndex: number;
+    text: string;
+    charCount: number;
+  }>;
+}): Promise<void> {
+  if (documentsMap.has(params.id)) return;
+  const embeddings = await embedTexts(params.chunks.map((c) => c.text));
+  const storedChunks: StoredChunk[] = params.chunks.map((c, idx) => ({
+    ...c,
+    embedding: embeddings[idx],
+  }));
+  documentsMap.set(params.id, {
+    id: params.id,
+    filename: params.filename,
+    sizeBytes: params.sizeBytes,
+    totalPages: params.totalPages,
+    createdAt: params.createdAt,
+    suggestedQuestions: params.suggestedQuestions,
+    extractionMethod: params.extractionMethod,
+    chunks: storedChunks,
+  });
+  saveStoreToDisk();
+}
+
 export async function queryDocumentRag(params: {
   documentId: string;
   question: string;

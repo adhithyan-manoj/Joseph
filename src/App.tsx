@@ -26,6 +26,32 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+async function parseApiJson<T>(res: Response): Promise<T> {
+  const rawText = await res.text();
+  if (!rawText) {
+    return {} as T;
+  }
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    if (res.status === 404) {
+      throw new Error(
+        'API endpoint not found. Make sure the backend API is deployed and GEMINI_API_KEY is configured.'
+      );
+    }
+    if (res.status === 413) {
+      throw new Error(
+        'PDF file exceeds the server upload limit (4.5 MB on Vercel serverless). Please try a smaller PDF.'
+      );
+    }
+    throw new Error(
+      rawText.length < 180
+        ? rawText
+        : `Server returned an unexpected response (HTTP ${res.status}).`
+    );
+  }
+}
+
 export default function App() {
   const [documents, setDocuments] = useState<RagDocumentSummary[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
@@ -46,6 +72,7 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const docDetailsCacheRef = useRef<Record<string, RagDocumentDetail>>({});
 
   const activeDocument =
     documents.find((d) => d.id === selectedDocId) ?? null;
@@ -54,10 +81,10 @@ export default function App() {
   const fetchDocuments = useCallback(async () => {
     try {
       const res = await fetch('/api/documents');
-      const data = (await res.json()) as {
+      const data = await parseApiJson<{
         documents?: RagDocumentSummary[];
         error?: string;
-      };
+      }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Failed to load documents.');
       }
@@ -87,23 +114,32 @@ export default function App() {
       return;
     }
 
+    const cached = docDetailsCacheRef.current[selectedDocId];
+    if (cached) {
+      setSelectedDocDetail(cached);
+    }
+
     let cancelled = false;
     setLoadingDetail(true);
     fetch(`/api/documents/${selectedDocId}`)
       .then(async (res) => {
-        const data = (await res.json()) as {
+        const data = await parseApiJson<{
           document?: RagDocumentDetail;
           error?: string;
-        };
+        }>(res);
         if (!res.ok || !data.document) {
+          if (res.status === 404 && cached) {
+            return;
+          }
           throw new Error(data.error || 'Failed to load document chunks.');
         }
+        docDetailsCacheRef.current[selectedDocId] = data.document;
         if (!cancelled) {
           setSelectedDocDetail(data.document);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !cached) {
           setErrorMessage(
             err instanceof Error ? err.message : 'Could not load document details.'
           );
@@ -145,10 +181,10 @@ export default function App() {
         method: 'POST',
         body: formData,
       });
-      const data = (await res.json()) as {
+      const data = await parseApiJson<{
         document?: RagDocumentSummary;
         error?: string;
-      };
+      }>(res);
 
       if (!res.ok || !data.document) {
         throw new Error(data.error || 'Failed to process PDF.');
@@ -182,10 +218,10 @@ export default function App() {
       const res = await fetch('/api/documents/sample', {
         method: 'POST',
       });
-      const data = (await res.json()) as {
+      const data = await parseApiJson<{
         document?: RagDocumentSummary;
         error?: string;
-      };
+      }>(res);
       if (!res.ok || !data.document) {
         throw new Error(data.error || 'Failed to load sample PDF.');
       }
@@ -213,10 +249,11 @@ export default function App() {
       const res = await fetch(`/api/documents/${docId}`, {
         method: 'DELETE',
       });
-      if (!res.ok) {
-        const data = (await res.json()) as { error?: string };
+      if (!res.ok && res.status !== 404) {
+        const data = await parseApiJson<{ error?: string }>(res);
         throw new Error(data.error || 'Failed to remove document.');
       }
+      delete docDetailsCacheRef.current[docId];
       setDocuments((prev) => {
         const next = prev.filter((d) => d.id !== docId);
         if (selectedDocId === docId) {
@@ -262,7 +299,7 @@ export default function App() {
     setIsAsking(true);
 
     try {
-      const res = await fetch(`/api/documents/${targetDocId}/ask`, {
+      let res = await fetch(`/api/documents/${targetDocId}/ask`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -270,11 +307,25 @@ export default function App() {
           history: previousHistory,
         }),
       });
-      const data = (await res.json()) as {
+
+      const cachedDoc = docDetailsCacheRef.current[targetDocId];
+      if (res.status === 404 && cachedDoc) {
+        res = await fetch(`/api/documents/${targetDocId}/ask`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            question: trimmed,
+            history: previousHistory,
+            fallbackDocument: cachedDoc,
+          }),
+        });
+      }
+
+      const data = await parseApiJson<{
         answer?: string;
         citations?: ChatTurn['citations'];
         error?: string;
-      };
+      }>(res);
 
       if (!res.ok || !data.answer) {
         throw new Error(data.error || 'Unable to generate an answer.');
