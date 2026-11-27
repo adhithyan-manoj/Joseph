@@ -29,15 +29,21 @@ const upload = multer({
 
 function formatApiError(err: unknown): { status: number; message: string } {
   const rawMessage = err instanceof Error ? err.message : 'Unexpected server error.';
+  if (rawMessage.includes('MISSING_GEMINI_API_KEY')) {
+    return {
+      status: 400,
+      message:
+        'GEMINI_API_KEY is not set on the server. Add GEMINI_API_KEY in your host environment variables (or Settings > Secrets) and redeploy.',
+    };
+  }
   if (
     rawMessage.includes('PERMISSION_DENIED') ||
-    rawMessage.includes('API_KEY_INVALID') ||
-    rawMessage.includes('GEMINI_API_KEY')
+    rawMessage.includes('API_KEY_INVALID')
   ) {
     return {
       status: 400,
       message:
-        'Gemini API key is missing or invalid. Please configure GEMINI_API_KEY in your environment variables.',
+        'Your GEMINI_API_KEY was rejected by the Gemini API. Please check the key value and redeploy.',
     };
   }
   if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {

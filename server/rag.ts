@@ -47,11 +47,10 @@ const STORE_PATH = path.join('/tmp', 'foliorag-documents.json');
 const documentsMap = new Map<string, StoredDocument>();
 
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const rawKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+  const apiKey = rawKey.trim().replace(/^["']|["']$/g, '');
   if (!apiKey) {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Please add your Gemini API key in Settings > Secrets.'
-    );
+    throw new Error('MISSING_GEMINI_API_KEY');
   }
   return new GoogleGenAI({
     apiKey,
