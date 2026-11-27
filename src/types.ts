@@ -36,5 +36,6 @@ export interface ChatTurn {
   content: string;
   citations?: RetrievedCitation[];
   topKUsed?: number;
+  retrievalMode?: 'gemini' | 'extractive';
   createdAt: string;
 }

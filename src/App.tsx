@@ -324,6 +324,7 @@ export default function App() {
       const data = await parseApiJson<{
         answer?: string;
         citations?: ChatTurn['citations'];
+        retrievalMode?: ChatTurn['retrievalMode'];
         error?: string;
       }>(res);
 
@@ -336,6 +337,7 @@ export default function App() {
         role: 'assistant',
         content: data.answer,
         citations: data.citations ?? [],
+        retrievalMode: data.retrievalMode,
         createdAt: new Date().toISOString(),
       };
 
@@ -699,27 +701,13 @@ export default function App() {
                       {activeMessages.length === 0 ? (
                         <div className="mx-auto flex max-w-2xl flex-col py-8">
                           <h2 className="text-lg font-semibold text-slate-900">
-                            {activeDocument.hasEmbeddings === false
-                              ? 'PDF extracted — AI key needed for Q&A'
-                              : 'Ready to answer questions from this PDF'}
+                            Ready to answer questions from this PDF
                           </h2>
                           <p className="mt-1.5 text-sm text-slate-600">
                             {activeDocument.hasEmbeddings === false
-                              ? 'Your PDF pages and chunks are ready to inspect and search under Browse Chunks. Configure GEMINI_API_KEY in your server environment variables to enable AI Q&A.'
+                              ? 'Ask a question or pick a prompt below to extract matching passages directly from the PDF text. Add GEMINI_API_KEY in server settings to enable AI synthesis.'
                               : 'Ask anything specific or choose a suggested prompt below. Each answer retrieves the most relevant passages and cites the source page.'}
                           </p>
-
-                          {activeDocument.hasEmbeddings === false && (
-                            <div className="mt-5">
-                              <button
-                                type="button"
-                                onClick={() => setMode('chunks')}
-                                className="inline-flex min-h-[40px] items-center whitespace-nowrap rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-100"
-                              >
-                                Open Browse Chunks
-                              </button>
-                            </div>
-                          )}
 
                           {activeDocument.suggestedQuestions.length > 0 && (
                             <div className="mt-6 flex flex-col gap-2.5">
@@ -762,7 +750,9 @@ export default function App() {
                               ) : (
                                 <div className="w-full rounded-xl border border-slate-200 bg-white p-5">
                                   <div className="mb-2 font-mono text-xs text-slate-500">
-                                    Grounded Answer
+                                    {turn.retrievalMode === 'extractive'
+                                      ? 'Extractive Passage Match (Local Retrieval)'
+                                      : 'Grounded Answer'}
                                   </div>
                                   <MarkdownAnswer text={turn.content} />
                                   <CitationList citations={turn.citations ?? []} />

@@ -48,7 +48,7 @@ export interface RetrievedCitation {
 const STORE_PATH = path.join('/tmp', 'foliorag-documents.json');
 const documentsMap = new Map<string, StoredDocument>();
 
-function getAiClient(): GoogleGenAI {
+function resolveGeminiApiKey(): string {
   const rawKey =
     process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_API_KEY ||
@@ -56,7 +56,11 @@ function getAiClient(): GoogleGenAI {
     process.env.VITE_GEMINI_API_KEY ||
     process.env.API_KEY ||
     '';
-  const apiKey = rawKey.trim().replace(/^["']|["']$/g, '');
+  return rawKey.trim().replace(/^["']|["']$/g, '');
+}
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = resolveGeminiApiKey();
   if (!apiKey) {
     throw new Error('MISSING_GEMINI_API_KEY');
   }
@@ -422,6 +426,264 @@ async function generateSuggestedQuestions(
   ];
 }
 
+const STOPWORDS = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'can', 'could', 'did', 'do',
+  'does', 'doc', 'document', 'file', 'find', 'for', 'from', 'give', 'has', 'have',
+  'how', 'in', 'into', 'is', 'it', 'its', 'list', 'me', 'mentioned', 'of', 'on',
+  'or', 'pdf', 'please', 'show', 'tell', 'that', 'the', 'their', 'there', 'these',
+  'this', 'to', 'was', 'were', 'what', 'when', 'where', 'which', 'who', 'why',
+  'will', 'with', 'would', 'you', 'your',
+]);
+
+function normalizeToken(token: string): string {
+  if (token.length > 4 && token.endsWith('ies')) return `${token.slice(0, -3)}y`;
+  if (token.length > 4 && token.endsWith('ing')) return token.slice(0, -3);
+  if (token.length > 3 && token.endsWith('es')) return token.slice(0, -2);
+  if (token.length > 3 && token.endsWith('s')) return token.slice(0, -1);
+  return token;
+}
+
+function tokenizeForRetrieval(text: string): string[] {
+  const matches = text.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  const tokens: string[] = [];
+  for (const raw of matches) {
+    if (STOPWORDS.has(raw)) continue;
+    tokens.push(normalizeToken(raw));
+  }
+  return tokens;
+}
+
+function splitChunkIntoStatements(text: string): string[] {
+  const rawLines = text
+    .split(/\n+|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+  const statements: string[] = [];
+  for (const line of rawLines) {
+    // Also split inline "Label: value" segments if unpdf joined adjacent PDF lines
+    const subParts = line.split(/\s+(?=[A-Z][a-zA-Z0-9\s]{1,28}:\s)/);
+    for (const part of subParts) {
+      const cleaned = part.trim();
+      if (cleaned.length > 0) {
+        statements.push(cleaned);
+      }
+    }
+  }
+  return statements;
+}
+
+function buildLocalSuggestedQuestions(chunks: StoredChunk[]): string[] {
+  const combined = chunks
+    .slice(0, 8)
+    .map((c) => c.text)
+    .join('\n');
+  const lower = combined.toLowerCase();
+  const suggestions: string[] = [];
+
+  if (lower.includes('location')) {
+    suggestions.push('What is the location mentioned in this document?');
+  }
+  if (lower.includes('budget') || lower.includes('financial') || lower.includes('$')) {
+    suggestions.push('What financial numbers or savings are reported?');
+  }
+  if (lower.includes('schedule') || lower.includes('maintenance') || lower.includes('202')) {
+    suggestions.push('What schedule, dates, or future plans are outlined?');
+  }
+  if (lower.includes('overview') || lower.includes('summary')) {
+    suggestions.push('What is the main overview of this document?');
+  }
+
+  const defaults = [
+    'Summarize the key points in this PDF.',
+    'What important numbers or dates are mentioned?',
+    'What conclusions or next steps are described?',
+  ];
+  for (const q of defaults) {
+    if (suggestions.length >= 3) break;
+    if (!suggestions.includes(q)) suggestions.push(q);
+  }
+  return suggestions.slice(0, 3);
+}
+
+function queryDocumentLocally(
+  doc: StoredDocument,
+  question: string,
+  topK: number
+): {
+  answer: string;
+  citations: RetrievedCitation[];
+  topKUsed: number;
+  retrievalMode: 'extractive';
+} {
+  const queryLower = question.toLowerCase().trim();
+  const queryTokens = tokenizeForRetrieval(question);
+  const isSummaryQuery = /\b(summary|summarize|overview|about|main points|key points|details|everything)\b/i.test(
+    question
+  );
+
+  // Compute document frequency across chunks for BM25 weighting
+  const chunkTokensList = doc.chunks.map((c) => tokenizeForRetrieval(c.text));
+  const avgDocLen =
+    chunkTokensList.reduce((acc, t) => acc + t.length, 0) /
+    Math.max(1, chunkTokensList.length);
+  const df = new Map<string, number>();
+  for (const tokens of chunkTokensList) {
+    const unique = new Set(tokens);
+    for (const t of unique) {
+      df.set(t, (df.get(t) ?? 0) + 1);
+    }
+  }
+
+  const N = doc.chunks.length;
+  const k1 = 1.5;
+  const b = 0.75;
+
+  const scoredChunks = doc.chunks.map((chunk, idx) => {
+    const docTokens = chunkTokensList[idx];
+    const tf = new Map<string, number>();
+    for (const t of docTokens) {
+      tf.set(t, (tf.get(t) ?? 0) + 1);
+    }
+
+    let bm25 = 0;
+    for (const qt of queryTokens) {
+      const freq = tf.get(qt) ?? 0;
+      if (freq === 0) continue;
+      const docFreq = df.get(qt) ?? 0;
+      const idf = Math.log(1 + (N - docFreq + 0.5) / (docFreq + 0.5));
+      const denom = freq + k1 * (1 - b + b * (docTokens.length / Math.max(1, avgDocLen)));
+      bm25 += idf * ((freq * (k1 + 1)) / denom);
+    }
+
+    const chunkLower = chunk.text.toLowerCase();
+    if (queryLower.length >= 3 && chunkLower.includes(queryLower)) {
+      bm25 += 2.5;
+    }
+
+    // For broad summary requests with few specific keywords, favor earlier pages slightly
+    const finalRaw = isSummaryQuery && bm25 === 0 ? 1 / (chunk.pageNumber + 0.5) : bm25;
+    return { chunk, rawScore: finalRaw };
+  });
+
+  const maxScore = Math.max(...scoredChunks.map((s) => s.rawScore), 0.0001);
+  const ranked = scoredChunks
+    .map((s) => ({
+      chunk: s.chunk,
+      score: Math.min(0.99, s.rawScore / (maxScore + 0.25)),
+      rawScore: s.rawScore,
+    }))
+    .sort((a, b) => b.rawScore - a.rawScore);
+
+  const topMatches = ranked.slice(0, topK);
+
+  // Extract highest-matching sentences from top chunks
+  const intentLocation = /\b(location|where|place|city|state|address|site|based)\b/i.test(
+    question
+  );
+  const intentTime = /\b(when|date|year|month|quarter|schedule|deadline|timeline)\b/i.test(
+    question
+  );
+  const intentMoney = /\b(cost|budget|price|save|saved|savings|financial|spend|expenditure|how much|amount)\b/i.test(
+    question
+  );
+  const intentWho = /\b(who|prepared|author|team|contact|emergency|owner)\b/i.test(
+    question
+  );
+
+  interface RankedSentence {
+    text: string;
+    pageNumber: number;
+    score: number;
+  }
+
+  const candidateSentences: RankedSentence[] = [];
+  for (const { chunk, rawScore } of topMatches) {
+    const statements = splitChunkIntoStatements(chunk.text);
+    statements.forEach((stmt, stmtIdx) => {
+      const stmtLower = stmt.toLowerCase();
+      const stmtTokens = new Set(tokenizeForRetrieval(stmt));
+      let sScore = rawScore * 0.15;
+
+      let matchedQueryTerms = 0;
+      for (const qt of queryTokens) {
+        if (stmtTokens.has(qt)) {
+          sScore += 3;
+          matchedQueryTerms++;
+        }
+      }
+      if (queryLower.length >= 3 && stmtLower.includes(queryLower)) {
+        sScore += 4;
+      }
+      if (queryLower.length >= 3 && stmtLower.startsWith(`${queryLower}:`)) {
+        sScore += 5;
+      }
+      if (intentLocation && /(location|address|city|state|arizona|site|facility|ridge)/i.test(stmt)) {
+        sScore += 2.5;
+      }
+      if (intentTime && /(20\d\d|q[1-4]|january|february|march|april|may|june|july|august|september|october|november|december|schedule|annual|every \d+ days)/i.test(stmt)) {
+        sScore += 2;
+      }
+      if (intentMoney && /(\$|\d+%|percent|budget|cost|saved|expenditure|tariff)/i.test(stmt)) {
+        sScore += 2.5;
+      }
+      if (intentWho && /(prepared by|contact|technician|operations|control desk|team)/i.test(stmt)) {
+        sScore += 2.5;
+      }
+      if (isSummaryQuery && matchedQueryTerms === 0) {
+        // Favor informative declarative lines over short titles
+        sScore += stmt.length > 45 ? 1.5 - stmtIdx * 0.05 : 0.2;
+      }
+
+      if (sScore > 0.35 && (matchedQueryTerms > 0 || isSummaryQuery || stmtLower.includes(queryLower))) {
+        candidateSentences.push({
+          text: stmt,
+          pageNumber: chunk.pageNumber,
+          score: sScore,
+        });
+      }
+    });
+  }
+
+  candidateSentences.sort((a, b) => b.score - a.score);
+
+  const picked: RankedSentence[] = [];
+  const seen = new Set<string>();
+  for (const item of candidateSentences) {
+    const key = item.text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    picked.push(item);
+    if (picked.length >= (isSummaryQuery ? 4 : 3)) break;
+  }
+
+  let answer: string;
+  if (picked.length === 0) {
+    answer = `No matching passages for "${question.trim()}" were found in **${doc.filename}**. Try searching a keyword from the document or inspect all text under **Browse Chunks**.`;
+  } else if (picked.length === 1) {
+    answer = `${picked[0].text} [Page ${picked[0].pageNumber}]`;
+  } else {
+    answer = picked
+      .map((item) => `- ${item.text} [Page ${item.pageNumber}]`)
+      .join('\n');
+  }
+
+  const citations: RetrievedCitation[] = topMatches.map(({ chunk, score }) => ({
+    chunkId: chunk.id,
+    pageNumber: chunk.pageNumber,
+    chunkIndex: chunk.chunkIndex,
+    text: chunk.text,
+    score: Number(score.toFixed(4)),
+  }));
+
+  return {
+    answer,
+    citations,
+    topKUsed: topK,
+    retrievalMode: 'extractive',
+  };
+}
+
 export async function ingestPdfDocument(
   buffer: Buffer,
   filename: string,
@@ -442,14 +704,10 @@ export async function ingestPdfDocument(
 
   let embeddings: number[][] = [];
   let hasEmbeddings = false;
-  try {
+  if (resolveGeminiApiKey()) {
     embeddings = await embedTexts(rawChunks.map((c) => c.text));
     hasEmbeddings = true;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : '';
-    if (!msg.includes('MISSING_GEMINI_API_KEY')) {
-      throw err;
-    }
+  } else {
     embeddings = rawChunks.map(() => []);
   }
 
@@ -470,7 +728,7 @@ export async function ingestPdfDocument(
     .join('\n\n');
   const suggestedQuestions = hasEmbeddings
     ? await generateSuggestedQuestions(filename, previewText)
-    : [];
+    : buildLocalSuggestedQuestions(storedChunks);
 
   const doc: StoredDocument = {
     id: docId,
@@ -526,7 +784,16 @@ export async function rehydrateDocument(params: {
   }>;
 }): Promise<void> {
   if (documentsMap.has(params.id)) return;
-  const embeddings = await embedTexts(params.chunks.map((c) => c.text));
+
+  let embeddings: number[][] = [];
+  let hasEmbeddings = false;
+  if (resolveGeminiApiKey()) {
+    embeddings = await embedTexts(params.chunks.map((c) => c.text));
+    hasEmbeddings = true;
+  } else {
+    embeddings = params.chunks.map(() => []);
+  }
+
   const storedChunks: StoredChunk[] = params.chunks.map((c, idx) => ({
     ...c,
     embedding: embeddings[idx],
@@ -539,6 +806,7 @@ export async function rehydrateDocument(params: {
     createdAt: params.createdAt,
     suggestedQuestions: params.suggestedQuestions,
     extractionMethod: params.extractionMethod,
+    hasEmbeddings,
     chunks: storedChunks,
   });
   saveStoreToDisk();
@@ -549,10 +817,21 @@ export async function queryDocumentRag(params: {
   question: string;
   topK?: number;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
-}): Promise<{ answer: string; citations: RetrievedCitation[]; topKUsed: number }> {
+}): Promise<{
+  answer: string;
+  citations: RetrievedCitation[];
+  topKUsed: number;
+  retrievalMode: 'gemini' | 'extractive';
+}> {
   const doc = documentsMap.get(params.documentId);
   if (!doc) {
     throw new Error('Document not found.');
+  }
+
+  const topK = Math.min(Math.max(Number(params.topK) || 5, 1), Math.min(10, doc.chunks.length));
+
+  if (!resolveGeminiApiKey()) {
+    return queryDocumentLocally(doc, params.question, topK);
   }
 
   if (doc.hasEmbeddings === false || doc.chunks.some((c) => c.embedding.length === 0)) {
@@ -565,7 +844,6 @@ export async function queryDocumentRag(params: {
     saveStoreToDisk();
   }
 
-  const topK = Math.min(Math.max(Number(params.topK) || 5, 1), Math.min(10, doc.chunks.length));
   const [questionEmbedding] = await embedTexts([params.question]);
 
   const scored = doc.chunks.map((chunk) => ({
@@ -625,6 +903,7 @@ export async function queryDocumentRag(params: {
     answer,
     citations,
     topKUsed: topK,
+    retrievalMode: 'gemini',
   };
 }
 
